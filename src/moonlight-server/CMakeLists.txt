@@ -136,6 +136,7 @@ file(GLOB SRC_LIST SRCS
         audio/*.cpp
         control/*.cpp
         gst-plugin/*.cpp
+        host-display/*.cpp
         rest/*.cpp
         rtp/*.cpp
         rtsp/*.cpp

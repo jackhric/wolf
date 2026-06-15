@@ -9,6 +9,7 @@
 #include <csignal>
 #include <exceptions/exceptions.h>
 #include <filesystem>
+#include <host-display/host_display.hpp>
 #include <immer/array_transient.hpp>
 #include <immer/map_transient.hpp>
 #include <immer/vector_transient.hpp>
@@ -243,6 +244,20 @@ void run() {
   auto moonlight_sess_handlers = sessions::setup_moonlight_handlers(local_state, runtime_dir, audio_server);
   // Setup event handlers for player Lobbies
   auto lobbies_handlers = sessions::setup_lobbies_handlers(local_state, runtime_dir, audio_server);
+
+  // Optional: local "LookingGlass-style" host window — creates and owns one lobby.
+  immer::vector<immer::box<events::EventBusHandlers>> host_display_handlers;
+  if (auto enabled = utils::get_env("WOLF_HOST_DISPLAY_ENABLED"); enabled && std::string_view(enabled) == "true") {
+    wolf::host_display::HostDisplayConfig hd_cfg{
+        .enabled = true,
+        .app_id = utils::get_env("WOLF_HOST_DISPLAY_APP_ID", ""),
+        .profile_id = utils::get_env("WOLF_HOST_DISPLAY_PROFILE_ID", events::MOONLIGHT_PROFILE_ID.data()),
+        .width = std::stoi(utils::get_env("WOLF_HOST_DISPLAY_WIDTH", "1920")),
+        .height = std::stoi(utils::get_env("WOLF_HOST_DISPLAY_HEIGHT", "1080")),
+        .refresh_rate = std::stoi(utils::get_env("WOLF_HOST_DISPLAY_REFRESH_RATE", "60"))};
+    host_display_handlers =
+        wolf::host_display::setup_host_display_handlers(local_state, runtime_dir, audio_server, hd_cfg);
+  }
 
   // Park the main thread until a termination signal arrives. supervisord sends
   // SIGINT on container stop (stopsignal=INT) and waits stopwaitsecs for us to

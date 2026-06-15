@@ -141,6 +141,45 @@ void start_video_producer(const std::string &session_id,
   });
 }
 
+void start_local_consumer(const std::string &lobby_id, const std::shared_ptr<events::EventBusType> &event_bus) {
+  // sync=false: render the freshest frame, don't pace to the clock (the producer
+  //   already paces at the lobby fps; this is a local preview).
+  // leaky-type=downstream + shallow queue: a stalled window must never apply
+  //   backpressure onto the shared producer (which would stutter a co-attached
+  //   Moonlight stream consuming the same {lobby_id}_video bus).
+  // vapostproc consumes the producer's video/x-raw(memory:DMABuf), drm-format=...
+  // and hands waylandsink a format it accepts. This mirrors the working Moonlight
+  // consumer (interpipesrc ! vapostproc ! ...); a bare interpipesrc ! waylandsink
+  // fails interpipe caps intersection (producer drm-format vs sink DMA_DRM).
+  //
+  // EXPERIMENTAL escape hatch: WOLF_HOST_DISPLAY_PIPELINE overrides the whole
+  // pipeline string ({lobby_id} is substituted), so the element chain can be
+  // tuned without a rebuild while we settle Phase 2.
+  std::string pipeline;
+  if (auto override_tmpl = utils::get_env("WOLF_HOST_DISPLAY_PIPELINE")) {
+    pipeline = fmt::format(fmt::runtime(override_tmpl), fmt::arg("lobby_id", lobby_id));
+  } else {
+    pipeline = fmt::format("interpipesrc listen-to={lobby_id}_video is-live=true stream-sync=restart-ts "
+                           "max-bytes=0 max-buffers=1 leaky-type=downstream ! \n"
+                           "queue leaky=downstream max-size-buffers=1 ! \n"
+                           "vapostproc ! \n"
+                           "waylandsink sync=false",
+                           fmt::arg("lobby_id", lobby_id));
+  }
+  logs::log(logs::debug, "[GSTREAMER] Starting local consumer: {}", pipeline);
+  run_pipeline(pipeline, [=](auto pipeline) {
+    auto stop_lobby_handler = event_bus->register_handler<immer::box<events::StopLobbyEvent>>(
+        [lobby_id, pipeline](const immer::box<events::StopLobbyEvent> &ev) {
+          if (ev->lobby_id == lobby_id) {
+            logs::log(logs::debug, "[GSTREAMER] Stopping local consumer: {}", lobby_id);
+            gst_element_send_event(pipeline.get(), gst_event_new_eos());
+          }
+        });
+
+    return immer::array<immer::box<events::EventBusHandlers>>{std::move(stop_lobby_handler)};
+  });
+}
+
 void start_audio_producer(const std::string &session_id,
                           const std::shared_ptr<events::EventBusType> &event_bus,
                           int channel_count,

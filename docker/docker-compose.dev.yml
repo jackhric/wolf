@@ -1,0 +1,70 @@
+# Dev compose for testing LOCAL Wolf source (incl. the host-display module).
+#
+# Unlike the published image, this BUILDS ./docker/wolf.Dockerfile from your
+# working tree, so your changes are in the binary. NVIDIA path (RTX 2080 SUPER,
+# renderD129) via the NVIDIA Container Toolkit.
+#
+#   cd "<repo root>"
+#   docker compose -f docker/docker-compose.dev.yml up --build
+#
+# Wolf talks to the host Docker socket to spawn each app as its own container.
+# Config + certs live in /etc/wolf on the host (auto-generated on first boot).
+services:
+  wolf:
+    build:
+      context: ..
+      dockerfile: docker/wolf.Dockerfile
+      target: runner
+    image: wolf:dev
+    container_name: wolf-dev
+    environment:
+      - NVIDIA_DRIVER_CAPABILITIES=all
+      - NVIDIA_VISIBLE_DEVICES=all
+      # Intel iGPU (renderD128). The NVIDIA node (renderD129) panics the virtual
+      # compositor's DMABuf allocator ("Failed to create DMA buffer"); Intel's
+      # GBM path works. Revisit NVIDIA once the compositor/driver issue is sorted.
+      - WOLF_RENDER_NODE=/dev/dri/renderD128
+      - WOLF_LOG_LEVEL=DEBUG
+
+      # --- host-display (Phase 1) ---------------------------------------------
+      # Set APP_ID to one of the apps in /etc/wolf/cfg/config.toml after first
+      # boot (Wolf seeds defaults like "Firefox", "Steam", a test desktop, etc.).
+      # Until then leave enabled=false so Wolf boots normally and writes the
+      # config you can read app ids from.
+      - WOLF_HOST_DISPLAY_ENABLED=true
+      - WOLF_HOST_DISPLAY_APP_ID=134906179   # "Wolf UI" (real GUI -> actually renders)
+      # - WOLF_HOST_DISPLAY_PROFILE_ID=moonlight-profile-id
+      # - WOLF_HOST_DISPLAY_WIDTH=1920
+      # - WOLF_HOST_DISPLAY_HEIGHT=1080
+      # - WOLF_HOST_DISPLAY_REFRESH_RATE=60
+
+      # Phase 2 (EXPERIMENTAL): waylandsink renders to the HOST compositor. We mount
+      # the host Wayland socket into Wolf's XDG_RUNTIME_DIR (/run/user/wolf) and point
+      # WAYLAND_DISPLAY at it. Phase 4 removes this by moving the renderer to the host.
+      - WAYLAND_DISPLAY=wayland-0
+      # The image defaults GST_GL_WINDOW=surfaceless (for headless encode); waylandsink's
+      # glupload path needs a real Wayland GL window. Nothing in Wolf's encode path uses
+      # GL windows (CUDA/VA), so overriding to wayland is safe for this experiment.
+      - GST_GL_WINDOW=wayland
+    volumes:
+      - /etc/wolf/:/etc/wolf
+      - /var/run/docker.sock:/var/run/docker.sock:rw
+      - /dev/:/dev/:rw
+      - /run/udev:/run/udev:rw
+      # Host KDE/Wayland socket -> Wolf's runtime dir (uid 1000 on host).
+      - /run/user/1000/wayland-0:/run/user/wolf/wayland-0
+    device_cgroup_rules:
+      - 'c 13:* rmw'
+    devices:
+      - /dev/dri
+      - /dev/uinput
+      - /dev/uhid
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    network_mode: host
+    restart: "no"

@@ -44,6 +44,17 @@ void start_audio_producer(const std::string &session_id,
                           const std::string &sink_name,
                           const std::string &server_name);
 
+/**
+ * Local consumer of a lobby's pre-encode video, rendered to the host display via
+ * waylandsink. Taps the {lobby_id}_video interpipe as an additional consumer, so
+ * it neither re-encodes nor disturbs a co-attached Moonlight stream.
+ *
+ * Blocks (runs a GStreamer main loop) until the lobby stops, so call on its own
+ * thread. EXPERIMENTAL: this puts a host-display-touching pipeline inside the Wolf
+ * container; Phase 4 moves the renderer to a separate host binary.
+ */
+void start_local_consumer(const std::string &lobby_id, const std::shared_ptr<events::EventBusType> &event_bus);
+
 void start_streaming_video(immer::box<events::VideoSession> video_session,
                            const std::shared_ptr<events::EventBusType> &event_bus,
                            std::string client_ip,
