@@ -80,6 +80,13 @@ if (BUILD_MOONLIGHT)
     add_subdirectory(src/moonlight-server)
 endif (BUILD_MOONLIGHT)
 
+# Host-side companion for the host-display diode. Off by default: it is a
+# bare-metal host binary, not part of the Wolf daemon image.
+option(BUILD_LOCAL_CLIENT "Build the host-side wolf-local-client" OFF)
+if (BUILD_LOCAL_CLIENT)
+    add_subdirectory(src/wolf-local-client)
+endif (BUILD_LOCAL_CLIENT)
+
 # Testing only available if this is the main app
 # Emergency override MODERN_CMAKE_BUILD_TESTING provided as well
 if ((CMAKE_PROJECT_NAME STREQUAL PROJECT_NAME OR MODERN_CMAKE_BUILD_TESTING)

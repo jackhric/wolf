@@ -4,9 +4,12 @@
 #include <control/control.hpp>
 #include <core/batched_send.hpp>
 #include <gst-video-context.hpp>
+#include <gstreamer-1.0/gst/allocators/gstdmabuf.h>
 #include <gstreamer-1.0/gst/app/gstappsink.h>
 #include <gstreamer-1.0/gst/app/gstappsrc.h>
+#include <gstreamer-1.0/gst/video/video.h>
 #include <helpers/utils.hpp>
+#include <host-display/protocol/diode_protocol.hpp>
 #include <immer/array.hpp>
 #include <immer/box.hpp>
 #include <memory>
@@ -172,6 +175,205 @@ void start_local_consumer(const std::string &lobby_id, const std::shared_ptr<eve
         [lobby_id, pipeline](const immer::box<events::StopLobbyEvent> &ev) {
           if (ev->lobby_id == lobby_id) {
             logs::log(logs::debug, "[GSTREAMER] Stopping local consumer: {}", lobby_id);
+            gst_element_send_event(pipeline.get(), gst_event_new_eos());
+          }
+        });
+
+    return immer::array<immer::box<events::EventBusHandlers>>{std::move(stop_lobby_handler)};
+  });
+}
+
+namespace diode {
+
+namespace proto = wolf::host_display::protocol;
+
+/**
+ * Extract a DiodeFrame from an appsink sample: DMABuf fd(s) + per-plane layout +
+ * DRM fourcc/modifier. Returns false (and logs) on any non-DMABuf or malformed
+ * sample so the caller can drop the frame rather than forward garbage.
+ */
+static bool extract_frame(GstSample *sample, uint32_t seq, DiodeFrame &out) {
+  GstCaps *caps = gst_sample_get_caps(sample);
+  GstBuffer *buffer = gst_sample_get_buffer(sample);
+  if (!caps || !buffer) {
+    logs::log(logs::warning, "[DIODE] sample missing caps/buffer");
+    return false;
+  }
+
+  // fourcc/modifier/dimensions come from the DRM caps. Its embedded vinfo has
+  // the opaque DMA_DRM format (0 planes), so per-plane layout must come from the
+  // buffer's GstVideoMeta instead (mandatory for VA DMABuf — we force it via the
+  // allocation-query probe).
+  GstVideoInfoDmaDrm drm_info;
+  gst_video_info_dma_drm_init(&drm_info);
+  if (!gst_video_info_dma_drm_from_caps(&drm_info, caps)) {
+    logs::log(logs::warning, "[DIODE] caps are not a DMABuf DRM format: {}", gst_caps_to_string(caps));
+    return false;
+  }
+
+  GstVideoMeta *vmeta = gst_buffer_get_video_meta(buffer);
+  if (!vmeta) {
+    logs::log(logs::warning, "[DIODE] buffer has no GstVideoMeta");
+    return false;
+  }
+
+  out.desc = proto::FrameDescriptor{};
+  out.desc.seq = seq;
+  out.desc.width = vmeta->width;
+  out.desc.height = vmeta->height;
+  out.desc.drm_fourcc = drm_info.drm_fourcc;
+  out.desc.modifier = drm_info.drm_modifier;
+
+  guint n_planes = vmeta->n_planes;
+  if (n_planes == 0 || n_planes > proto::MAX_PLANES) {
+    logs::log(logs::warning, "[DIODE] bad plane count {}", n_planes);
+    return false;
+  }
+  out.desc.n_planes = n_planes;
+
+  for (guint p = 0; p < n_planes; p++) {
+    out.desc.offset[p] = vmeta->offset[p];
+    out.desc.stride[p] = vmeta->stride[p];
+  }
+
+  // Map each plane to the fd of its backing GstMemory. gst_video_meta_get_plane_info
+  // is not used; instead resolve the memory that holds each plane's first byte.
+  // Dedup identical fds so a single-fd multi-plane buffer transports one fd.
+  for (guint p = 0; p < n_planes; p++) {
+    guint mem_idx = 0, n_mem = 0;
+    gsize skip = 0;
+    if (!gst_buffer_find_memory(buffer, vmeta->offset[p], 1, &mem_idx, &n_mem, &skip)) {
+      logs::log(logs::warning, "[DIODE] plane {} has no backing memory", p);
+      return false;
+    }
+    GstMemory *mem = gst_buffer_peek_memory(buffer, mem_idx);
+    if (!mem || !gst_is_dmabuf_memory(mem)) {
+      logs::log(logs::warning, "[DIODE] plane {} memory is not DMABuf", p);
+      return false;
+    }
+    int fd = gst_dmabuf_memory_get_fd(mem);
+
+    int fd_index = -1;
+    for (int i = 0; i < out.n_fds; i++) {
+      if (out.fds[i] == fd) {
+        fd_index = i;
+        break;
+      }
+    }
+    if (fd_index < 0) {
+      fd_index = out.n_fds;
+      out.fds[out.n_fds++] = fd;
+    }
+    out.desc.fd_index[p] = fd_index;
+  }
+  out.desc.n_fds = out.n_fds;
+  return true;
+}
+
+struct ConsumerCtx {
+  DiodeFrameCallback on_frame;
+  uint32_t seq = 0;
+  // Stage 1 diagnostic: log the first few frames' layout to resolve the
+  // fd-vs-plane question empirically before the EGL import path exists.
+  int logged = 0;
+};
+
+/**
+ * VA's DMABuf output path refuses to negotiate unless downstream advertises
+ * GstVideoMeta support in the ALLOCATION query ("DMABuf caps negotiated without
+ * the mandatory support of VideoMeta"). appsink doesn't add it on its own, so we
+ * answer the allocation query on its sink pad.
+ */
+static GstPadProbeReturn allocation_query_probe(GstPad *pad, GstPadProbeInfo *info, gpointer) {
+  GstQuery *query = GST_PAD_PROBE_INFO_QUERY(info);
+  if (GST_QUERY_TYPE(query) == GST_QUERY_ALLOCATION) {
+    if (!gst_query_find_allocation_meta(query, GST_VIDEO_META_API_TYPE, nullptr)) {
+      gst_query_add_allocation_meta(query, GST_VIDEO_META_API_TYPE, nullptr);
+    }
+  }
+  return GST_PAD_PROBE_OK;
+}
+
+static GstFlowReturn on_new_sample(GstAppSink *appsink, gpointer user_data) {
+  auto *ctx = static_cast<ConsumerCtx *>(user_data);
+  std::shared_ptr<GstSample> sample(gst_app_sink_pull_sample(appsink), gst_sample_unref);
+  if (!sample) {
+    return GST_FLOW_ERROR;
+  }
+
+  DiodeFrame frame;
+  if (!extract_frame(sample.get(), ctx->seq++, frame)) {
+    return GST_FLOW_OK; // drop malformed frame, keep the pipeline alive
+  }
+  frame.keepalive = sample; // pin the GstSample (and its fds) until the frame is released
+
+  if (ctx->logged < 5) {
+    ctx->logged++;
+    auto &d = frame.desc;
+    logs::log(logs::info,
+              "[DIODE] frame seq={} {}x{} fourcc=0x{:08x} mod=0x{:016x} planes={} fds={} "
+              "p0(off={},stride={},fd_idx={}) p1(off={},stride={},fd_idx={})",
+              d.seq, d.width, d.height, d.drm_fourcc, d.modifier, d.n_planes, frame.n_fds,
+              d.offset[0], d.stride[0], d.fd_index[0],
+              d.n_planes > 1 ? d.offset[1] : 0,
+              d.n_planes > 1 ? d.stride[1] : 0,
+              d.n_planes > 1 ? d.fd_index[1] : 0);
+  }
+
+  if (ctx->on_frame) {
+    ctx->on_frame(frame);
+  }
+  return GST_FLOW_OK;
+}
+
+} // namespace diode
+
+void start_diode_consumer(const std::string &lobby_id,
+                          const std::shared_ptr<events::EventBusType> &event_bus,
+                          DiodeFrameCallback on_frame) {
+  // Same interpipe tap + vapostproc bridge as start_local_consumer, but force a
+  // single NV12 DMABuf format (so the host client implements exactly one import
+  // path) and terminate in an appsink instead of waylandsink.
+  //
+  // The drm-format MUST carry vapostproc's advertised modifier — a bare
+  // "drm-format=NV12" does not intersect "NV12:0x<mod>". 0x0100000000000002 is
+  // I915_FORMAT_MOD_X_TILED (the Intel iGPU's NV12 modifier; NVIDIA is out of
+  // scope, see notes). We read the actual fourcc+modifier off the negotiated
+  // caps per frame, so the client adapts regardless.
+  std::string drm_format = utils::get_env("WOLF_HOST_DISPLAY_DRM_FORMAT", "NV12:0x0100000000000002");
+  std::string pipeline =
+      fmt::format("interpipesrc listen-to={lobby_id}_video is-live=true stream-sync=restart-ts "
+                  "max-bytes=0 max-buffers=1 leaky-type=downstream ! \n"
+                  "queue leaky=downstream max-size-buffers=1 ! \n"
+                  "vapostproc ! \n"
+                  "video/x-raw(memory:DMABuf), drm-format={drm_format} ! \n"
+                  "appsink name=wolf_diode_sink emit-signals=false sync=false max-buffers=1 drop=true",
+                  fmt::arg("lobby_id", lobby_id),
+                  fmt::arg("drm_format", drm_format));
+  logs::log(logs::debug, "[DIODE] Starting diode consumer: {}", pipeline);
+
+  auto ctx = std::make_shared<diode::ConsumerCtx>();
+  ctx->on_frame = std::move(on_frame);
+
+  run_pipeline(pipeline, [=](auto pipeline) {
+    auto *appsink = gst_bin_get_by_name(GST_BIN(pipeline.get()), "wolf_diode_sink");
+    g_assert(GST_IS_APP_SINK(appsink));
+    g_object_set(appsink, "emit-signals", FALSE, NULL);
+
+    // Advertise GstVideoMeta support so VA's DMABuf path will negotiate.
+    GstPad *sink_pad = gst_element_get_static_pad(appsink, "sink");
+    gst_pad_add_probe(sink_pad, GST_PAD_PROBE_TYPE_QUERY_DOWNSTREAM, diode::allocation_query_probe, nullptr, nullptr);
+    gst_object_unref(sink_pad);
+
+    GstAppSinkCallbacks callbacks = {nullptr};
+    callbacks.new_sample = diode::on_new_sample;
+    gst_app_sink_set_callbacks(GST_APP_SINK(appsink), &callbacks, ctx.get(), nullptr);
+    gst_object_unref(appsink);
+
+    auto stop_lobby_handler = event_bus->register_handler<immer::box<events::StopLobbyEvent>>(
+        [lobby_id, pipeline, ctx](const immer::box<events::StopLobbyEvent> &ev) {
+          if (ev->lobby_id == lobby_id) {
+            logs::log(logs::debug, "[DIODE] Stopping diode consumer: {}", lobby_id);
             gst_element_send_event(pipeline.get(), gst_event_new_eos());
           }
         });

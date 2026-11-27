@@ -25,6 +25,9 @@ struct HostDisplayConfig {
   int height = 1080;
   int refresh_rate = 60;
   bool exclusive_input = true; // single local viewer => take input exclusively
+  // Diode sockets the bare-metal wolf-local-client connects to (Phase 4).
+  std::string video_socket_path;
+  std::string input_socket_path;
 };
 
 /**

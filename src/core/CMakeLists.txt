@@ -34,7 +34,7 @@ FetchContent_MakeAvailable(immer)
 target_link_libraries_system(wolf_core PUBLIC immer)
 unset(FPHSA_NAME_MISMATCHED)
 
-pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+pkg_check_modules(GSTREAMER REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-base-1.0 gstreamer-app-1.0 gstreamer-video-1.0 gstreamer-allocators-1.0)
 pkg_check_modules(GLIB2 REQUIRED IMPORTED_TARGET glib-2.0)
 
 if (NOT (GSTREAMER_FOUND))

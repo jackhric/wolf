@@ -46,6 +46,13 @@ services:
       # glupload path needs a real Wayland GL window. Nothing in Wolf's encode path uses
       # GL windows (CUDA/VA), so overriding to wayland is safe for this experiment.
       - GST_GL_WINDOW=wayland
+
+      # --- host-display (Phase 4): diode sockets -------------------------------
+      # The bare-metal wolf-local-client connects to these. They live in a host
+      # dir bind-mounted below so the host process can reach them. Inside the
+      # container they appear at /run/wolf-diode/.
+      - WOLF_HOST_DISPLAY_VIDEO_SOCKET=/run/wolf-diode/video.sock
+      - WOLF_HOST_DISPLAY_INPUT_SOCKET=/run/wolf-diode/input.sock
     volumes:
       - /etc/wolf/:/etc/wolf
       - /var/run/docker.sock:/var/run/docker.sock:rw
@@ -53,6 +60,11 @@ services:
       - /run/udev:/run/udev:rw
       # Host KDE/Wayland socket -> Wolf's runtime dir (uid 1000 on host).
       - /run/user/1000/wayland-0:/run/user/wolf/wayland-0
+      # Phase 4 diode sockets: shared dir so the bare-metal wolf-local-client
+      # (on the host) can connect to the listeners Wolf creates inside here.
+      # One-time host setup (no sudo): mkdir -p /run/user/1000/wolf-diode
+      # The host process then connects to /run/user/1000/wolf-diode/{video,input}.sock
+      - /run/user/1000/wolf-diode:/run/wolf-diode
     device_cgroup_rules:
       - 'c 13:* rmw'
     devices:

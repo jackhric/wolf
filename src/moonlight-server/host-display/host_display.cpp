@@ -1,4 +1,5 @@
 #include <chrono>
+#include <host-display/diode_server.hpp>
 #include <host-display/host_display.hpp>
 #include <immer/vector_transient.hpp>
 #include <memory>
@@ -20,16 +21,22 @@ using namespace std::chrono_literals;
 struct OwnedLobby {
   std::mutex mtx;
   std::optional<std::string> lobby_id;
+  std::unique_ptr<DiodeServer> diode; // host-side socket listener (Phase 4)
 
   void set(std::string id) {
     std::lock_guard lk(mtx);
     lobby_id = std::move(id);
   }
-  /** Clears ownership iff we currently own `id`. Returns true if it matched. */
+  /** Clears ownership iff we currently own `id`, tearing down the diode server.
+   * Returns true if it matched. */
   bool clear_if(std::string_view id) {
     std::lock_guard lk(mtx);
     if (lobby_id && *lobby_id == id) {
       lobby_id = std::nullopt;
+      if (diode) {
+        diode->stop();
+        diode.reset();
+      }
       return true;
     }
     return false;
@@ -88,11 +95,25 @@ static void bootstrap_lobby(const immer::box<state::AppState> &app_state,
   owned->set(lobby_id);
   logs::log(logs::info, "[HOST_DISPLAY] Owning lobby {} (app '{}')", lobby_id, cfg.app_id);
 
-  // Phase 2: tap the lobby's video into a local window on the host display. Runs
-  // a GStreamer main loop until the lobby stops (StopLobbyEvent -> EOS), so its
-  // own thread. EXPERIMENTAL — host-display-touching pipeline inside the container.
-  std::thread([lobby_id, ev_bus = app_state->event_bus]() {
-    streaming::start_local_consumer(lobby_id, ev_bus);
+  // Phase 4: bring up the diode sockets the bare-metal wolf-local-client connects
+  // to. Held under the same OwnedLobby so StopLobbyEvent tears it down.
+  {
+    std::lock_guard lk(owned->mtx);
+    owned->diode = std::make_unique<DiodeServer>(cfg.video_socket_path, cfg.input_socket_path);
+    owned->diode->start();
+  }
+
+  // Phase 4: tap the lobby's video into the diode appsink consumer, extracting a
+  // DMABuf DiodeFrame per frame and forwarding it to the connected host client
+  // over the video socket. Runs a GStreamer main loop until the lobby stops
+  // (StopLobbyEvent -> EOS), so its own thread.
+  std::thread([lobby_id, ev_bus = app_state->event_bus, owned]() {
+    streaming::start_diode_consumer(lobby_id, ev_bus, [owned](const streaming::DiodeFrame &frame) {
+      std::lock_guard lk(owned->mtx);
+      if (owned->diode) {
+        owned->diode->send_frame(frame.desc, frame.fds, frame.n_fds, frame.keepalive);
+      }
+    });
   }).detach();
 }
 

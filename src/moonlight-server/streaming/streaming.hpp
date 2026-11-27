@@ -9,7 +9,9 @@
 #include <gst-plugin/video.hpp>
 #include <gst/gst.h>
 #include <gstreamer-1.0/gst/app/gstappsrc.h>
+#include <host-display/protocol/diode_protocol.hpp>
 #include <immer/box.hpp>
+#include <functional>
 #include <memory>
 #include <moonlight/fec.hpp>
 
@@ -54,6 +56,35 @@ void start_audio_producer(const std::string &session_id,
  * container; Phase 4 moves the renderer to a separate host binary.
  */
 void start_local_consumer(const std::string &lobby_id, const std::shared_ptr<events::EventBusType> &event_bus);
+
+namespace host_display_protocol = wolf::host_display::protocol;
+
+/**
+ * A single extracted DMABuf frame: the wire descriptor plus the fds backing it.
+ * `keepalive` pins the underlying GstSample (a shared_ptr<GstSample>) so the fds
+ * stay valid for as long as the frame is held — the consumer hands ownership to
+ * on_frame, which keeps it in its in-flight set until the client acks the seq.
+ * Drop the keepalive to let GStreamer recycle the buffer.
+ */
+struct DiodeFrame {
+  host_display_protocol::FrameDescriptor desc;
+  int fds[host_display_protocol::MAX_PLANES] = {-1, -1, -1, -1};
+  int n_fds = 0;
+  std::shared_ptr<void> keepalive;
+};
+
+using DiodeFrameCallback = std::function<void(const DiodeFrame &)>;
+
+/**
+ * Phase 4 video consumer: taps {lobby_id}_video, converts to a single forced
+ * NV12 DMABuf format, and ends in an appsink. For each frame it extracts the
+ * DMABuf fd(s) + layout into a DiodeFrame and invokes on_frame. Like
+ * start_local_consumer this blocks on a GStreamer main loop until the lobby
+ * stops, so call it on its own thread.
+ */
+void start_diode_consumer(const std::string &lobby_id,
+                          const std::shared_ptr<events::EventBusType> &event_bus,
+                          DiodeFrameCallback on_frame);
 
 void start_streaming_video(immer::box<events::VideoSession> video_session,
                            const std::shared_ptr<events::EventBusType> &event_bus,

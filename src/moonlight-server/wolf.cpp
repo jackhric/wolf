@@ -254,7 +254,11 @@ void run() {
         .profile_id = utils::get_env("WOLF_HOST_DISPLAY_PROFILE_ID", events::MOONLIGHT_PROFILE_ID.data()),
         .width = std::stoi(utils::get_env("WOLF_HOST_DISPLAY_WIDTH", "1920")),
         .height = std::stoi(utils::get_env("WOLF_HOST_DISPLAY_HEIGHT", "1080")),
-        .refresh_rate = std::stoi(utils::get_env("WOLF_HOST_DISPLAY_REFRESH_RATE", "60"))};
+        .refresh_rate = std::stoi(utils::get_env("WOLF_HOST_DISPLAY_REFRESH_RATE", "60")),
+        .video_socket_path = utils::get_env("WOLF_HOST_DISPLAY_VIDEO_SOCKET",
+                                            (std::filesystem::path(runtime_dir) / "wolf-diode-video.sock").c_str()),
+        .input_socket_path = utils::get_env("WOLF_HOST_DISPLAY_INPUT_SOCKET",
+                                            (std::filesystem::path(runtime_dir) / "wolf-diode-input.sock").c_str())};
     host_display_handlers =
         wolf::host_display::setup_host_display_handlers(local_state, runtime_dir, audio_server, hd_cfg);
   }
